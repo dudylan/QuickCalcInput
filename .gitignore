@@ -1,0 +1,14 @@
+# Rust / Cargo build output
+/target
+*.pdb
+*.exe
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local screenshots / debug leftovers
+*.png.tmp
+dbg_*.txt

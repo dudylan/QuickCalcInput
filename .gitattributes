@@ -1,0 +1,5 @@
+# Normalize line endings: LF in repo, native on checkout.
+* text=auto
+# Windows resources and images are binary.
+*.ico binary
+*.png binary
