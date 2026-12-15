@@ -9,6 +9,8 @@ mod calc;
 #[cfg(target_os = "windows")]
 mod candidate;
 #[cfg(target_os = "windows")]
+mod history;
+#[cfg(target_os = "windows")]
 mod input_buffer;
 #[cfg(target_os = "windows")]
 mod replace;

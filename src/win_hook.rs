@@ -24,6 +24,7 @@
 //! newest content, so fast typing can never stack up redraws.
 
 use crate::calc;
+use crate::history;
 use crate::input_buffer::InputBuffer;
 use crate::{WM_APP_COMMIT, WM_APP_HIDE, WM_APP_SHOW};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
@@ -37,14 +38,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSLLHOOKSTRUCT, PostMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 pub const MODE_ALWAYS: u8 = 0;
 pub const MODE_HOTKEY: u8 = 1;
 pub const MODE_OPERATOR: u8 = 2;
+
+/// Commit format: what gets typed into the text field on Tab/=.
+pub const COMMIT_FORMAT_RESULT: u8 = 0; // 1+2  -> 3
+pub const COMMIT_FORMAT_FULL: u8 = 1; // 1+2 -> 1+2=3
 
 const DEFAULT_HINT: &str = "Tab 上屏";
 const SESSION_HINT: &str = "Esc 退出";
@@ -55,6 +60,7 @@ const HOTKEY_VK: u16 = 0x51; // 'Q'
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static MODE: AtomicU8 = AtomicU8::new(MODE_ALWAYS);
+static COMMIT_FORMAT: AtomicU8 = AtomicU8::new(COMMIT_FORMAT_RESULT);
 static SESSION: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
@@ -201,6 +207,16 @@ pub fn mode() -> u8 {
     MODE.load(Ordering::SeqCst)
 }
 
+/// What Tab/= writes: just the result, or the whole `1+2=3` equation.
+pub fn commit_format() -> u8 {
+    COMMIT_FORMAT.load(Ordering::SeqCst)
+}
+
+/// Switch commit format. Persisting the choice is the caller's job (tray).
+pub fn set_commit_format(fmt: u8) {
+    COMMIT_FORMAT.store(fmt, Ordering::SeqCst);
+}
+
 /// Switch activation mode. Persisting the choice is the caller's job (tray).
 ///
 /// Resident mode keeps the panel permanently visible (fixed at the bottom of
@@ -237,6 +253,37 @@ fn drop_candidate() {
     drop(buf);
     if had {
         post_to_main(WM_APP_HIDE, 0, 0);
+    }
+}
+
+/// Remember a valid expression in the panel history before it is dropped or
+/// committed, so it can be resumed with one click later.
+fn stash_if_valid(buf: &InputBuffer) {
+    if let Some((expr, _)) = buf.candidate() {
+        history::push(expr);
+    }
+}
+
+/// Restore a history entry: the buffer is reloaded so typing continues from
+/// it. (With the left button the expression was also typed at the caret by
+/// the click handler in `candidate.rs`, keeping buffer and text field
+/// consistent; the right button resumes in place without typing.)
+pub fn restore_buffer(expr: &str) {
+    let candidate_state = {
+        let mut buf = BUF.lock().unwrap_or_else(|e| e.into_inner());
+        buf.restore_from(expr);
+        buf.candidate()
+    };
+    let mode = MODE.load(Ordering::SeqCst);
+    match candidate_state {
+        Some((e, v)) => push_show(e, calc::format_result(v), DEFAULT_HINT),
+        None => {
+            if mode == MODE_ALWAYS {
+                push_show(expr.to_string(), "…".to_string(), DEFAULT_HINT);
+            } else {
+                post_to_main(WM_APP_HIDE, 0, 0);
+            }
+        }
     }
 }
 
@@ -295,6 +342,7 @@ fn handle_key_with(vk_code: u32, shift: bool, ctrl: bool, alt: bool) -> bool {
     // leave a stale buffer behind.
     if ctrl || alt || vk == VK_LWIN || vk == VK_RWIN {
         if !buf.is_empty() {
+            stash_if_valid(&buf);
             buf.reset();
             end_session_if_hotkey(mode);
             if mode == MODE_ALWAYS {
@@ -310,6 +358,7 @@ fn handle_key_with(vk_code: u32, shift: bool, ctrl: bool, alt: bool) -> bool {
         KeyAction::Ignore => {}
         KeyAction::Reset | KeyAction::Cancel => {
             let had_buffer = !buf.is_empty();
+            stash_if_valid(&buf);
             buf.reset();
             let session_was = end_session_if_hotkey(mode);
             if mode == MODE_ALWAYS {
@@ -332,9 +381,15 @@ fn handle_key_with(vk_code: u32, shift: bool, ctrl: bool, alt: bool) -> bool {
             if let Some((expr, value)) = buf.candidate() {
                 let result = calc::format_result(value);
                 let len = expr.chars().count();
+                history::push(expr.clone());
+                // What gets typed: the result alone, or the full equation.
+                let typed = match COMMIT_FORMAT.load(Ordering::SeqCst) {
+                    COMMIT_FORMAT_FULL => format!("{expr}={result}"),
+                    _ => result,
+                };
                 buf.reset();
                 end_session_if_hotkey(mode);
-                *COMMIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((len, result));
+                *COMMIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((len, typed));
                 unsafe { PostMessageW(hwnd, WM_APP_COMMIT, 0, 0) };
                 if mode == MODE_ALWAYS {
                     push_show_idle(); // resident bar goes back to idle after committing
@@ -443,16 +498,24 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         match wparam as u32 {
             // A click moves the caret: the tracked expression no longer sits
             // before it, so the buffer must die before it becomes dangerous.
+            // Clicks on the panel itself are exempt — they drive the history UI.
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                let info = &*(lparam as *const MSLLHOOKSTRUCT);
+                if crate::candidate::contains_point(info.pt) {
+                    return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                }
                 if ENABLED.load(Ordering::SeqCst)
                     && !BUF.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                 {
                     SESSION.store(false, Ordering::SeqCst);
+                    let mut buf = BUF.lock().unwrap_or_else(|e| e.into_inner());
+                    stash_if_valid(&buf);
+                    buf.reset();
+                    drop(buf);
                     if MODE.load(Ordering::SeqCst) == MODE_ALWAYS {
-                        BUF.lock().unwrap_or_else(|e| e.into_inner()).reset();
                         push_show_idle(); // resident bar stays, buffer dies
                     } else {
-                        drop_candidate();
+                        post_to_main(WM_APP_HIDE, 0, 0);
                     }
                 }
             }
@@ -588,6 +651,7 @@ mod tests {
 
     fn reset_globals() {
         MODE.store(MODE_ALWAYS, Ordering::SeqCst);
+        COMMIT_FORMAT.store(COMMIT_FORMAT_RESULT, Ordering::SeqCst);
         SESSION.store(false, Ordering::SeqCst);
         BUF.lock().unwrap_or_else(|e| e.into_inner()).reset();
         SHOW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -682,6 +746,17 @@ mod tests {
         assert_eq!(take_pending_commit(), Some((3, "15".to_string())));
         let shown = take_pending_show();
         assert_eq!(shown.map(|(e, _, _)| e), Some(IDLE_EXPR.to_string()));
+
+        // Full-equation format: same keystrokes, `7+8=15` is typed instead.
+        set_commit_format(COMMIT_FORMAT_FULL);
+        for vk in [DIGIT_7, VK_OEM_PLUS as u32, DIGIT_8] {
+            handle_key_with(vk, vk == VK_OEM_PLUS as u32, false, false);
+        }
+        assert!(handle_key_with(VK_TAB as u32, false, false, false));
+        // Backspace count is unchanged (3 = the typed expression), but the
+        // replacement text now carries the whole equation.
+        assert_eq!(take_pending_commit(), Some((3, "7+8=15".to_string())));
+        let _ = take_pending_show(); // drain the idle update
     }
 
     #[test]

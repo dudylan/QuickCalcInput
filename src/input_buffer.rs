@@ -41,6 +41,16 @@ impl InputBuffer {
         self.buf.pop();
     }
 
+    /// Replace the whole buffer with an expression restored from history.
+    pub fn restore_from(&mut self, expr: &str) {
+        self.buf.clear();
+        for c in expr.chars().take(Self::MAX_LEN) {
+            if matches!(c, '0'..='9' | '+' | '-' | '*' | '/' | '.' | '(' | ')') {
+                self.buf.push(c);
+            }
+        }
+    }
+
     /// Returns `Some((expr, value))` when the buffer should be offered as a
     /// candidate (and is therefore safe to commit).
     ///

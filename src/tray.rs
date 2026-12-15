@@ -3,6 +3,7 @@
 //! HKCU\Software\Microsoft\Windows\CurrentVersion\Run — that registry value
 //! *is* the setting, so no extra config file is needed.
 
+use crate::history;
 use crate::util::wide;
 use crate::win_hook;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -33,15 +34,25 @@ const ID_EXIT: usize = 102;
 const ID_MODE_ALWAYS: usize = 110;
 const ID_MODE_HOTKEY: usize = 111;
 const ID_MODE_OPERATOR: usize = 112;
+const ID_FORMAT_RESULT: usize = 120;
+const ID_FORMAT_FULL: usize = 121;
+const ID_HIST_1: usize = 130;
+const ID_HIST_3: usize = 131;
+const ID_HIST_5: usize = 132;
+const ID_HIST_10: usize = 133;
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const CONFIG_SUBKEY: &str = "Software\\QuickCalcInput";
 const VALUE_NAME: &str = "QuickCalcInput";
 const MODE_VALUE_NAME: &str = "Mode";
+const FORMAT_VALUE_NAME: &str = "CommitFormat";
+const HISTMAX_VALUE_NAME: &str = "HistoryMax";
 
 pub fn init(hwnd: HWND, hinstance: HINSTANCE) -> Result<(), String> {
-    // Restore the activation mode before the hook starts.
+    // Restore persisted settings before the hook starts.
     win_hook::set_mode(load_mode());
+    win_hook::set_commit_format(load_commit_format());
+    history::set_max(load_history_max());
     unsafe {
         let icon = create_calc_icon(hinstance);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -131,6 +142,7 @@ fn popup_menu(hwnd: HWND) {
         let enabled = win_hook::is_enabled();
         let autostart = autostart_enabled();
         let mode = win_hook::mode();
+        let fmt = win_hook::commit_format();
 
         AppendMenuW(menu, MF_STRING | MF_BYCOMMAND | flag_if(enabled), ID_ENABLE, wide("启用").as_ptr());
 
@@ -141,6 +153,25 @@ fn popup_menu(hwnd: HWND) {
             AppendMenuW(submenu, MF_STRING | MF_BYCOMMAND | flag_if(mode == win_hook::MODE_HOTKEY), ID_MODE_HOTKEY, wide("快捷键唤起 (Ctrl+Alt+Q)").as_ptr());
             AppendMenuW(submenu, MF_STRING | MF_BYCOMMAND | flag_if(mode == win_hook::MODE_OPERATOR), ID_MODE_OPERATOR, wide("按运算符唤起").as_ptr());
             AppendMenuW(menu, MF_POPUP | MF_BYCOMMAND, submenu as usize, wide("唤起方式").as_ptr());
+        }
+
+        // 上屏格式 submenu.
+        let fmt_menu = CreatePopupMenu();
+        if !fmt_menu.is_null() {
+            AppendMenuW(fmt_menu, MF_STRING | MF_BYCOMMAND | flag_if(fmt == win_hook::COMMIT_FORMAT_RESULT), ID_FORMAT_RESULT, wide("仅结果（1+2 → 3）").as_ptr());
+            AppendMenuW(fmt_menu, MF_STRING | MF_BYCOMMAND | flag_if(fmt == win_hook::COMMIT_FORMAT_FULL), ID_FORMAT_FULL, wide("算式=结果（1+2 → 1+2=3）").as_ptr());
+            AppendMenuW(menu, MF_POPUP | MF_BYCOMMAND, fmt_menu as usize, wide("上屏格式").as_ptr());
+        }
+
+        // 历史条数 submenu.
+        let hist_menu = CreatePopupMenu();
+        if !hist_menu.is_null() {
+            let cur = history::max_entries();
+            AppendMenuW(hist_menu, MF_STRING | MF_BYCOMMAND | flag_if(cur == 1), ID_HIST_1, wide("1 条").as_ptr());
+            AppendMenuW(hist_menu, MF_STRING | MF_BYCOMMAND | flag_if(cur == 3), ID_HIST_3, wide("3 条").as_ptr());
+            AppendMenuW(hist_menu, MF_STRING | MF_BYCOMMAND | flag_if(cur == 5), ID_HIST_5, wide("5 条").as_ptr());
+            AppendMenuW(hist_menu, MF_STRING | MF_BYCOMMAND | flag_if(cur == 10), ID_HIST_10, wide("10 条").as_ptr());
+            AppendMenuW(menu, MF_POPUP | MF_BYCOMMAND, hist_menu as usize, wide("历史条数").as_ptr());
         }
 
         AppendMenuW(
@@ -183,6 +214,24 @@ fn popup_menu(hwnd: HWND) {
                 win_hook::set_mode(new_mode);
                 save_mode(new_mode);
                 update_tip();
+            }
+            ID_FORMAT_RESULT | ID_FORMAT_FULL => {
+                let new_fmt = match cmd as usize {
+                    ID_FORMAT_FULL => win_hook::COMMIT_FORMAT_FULL,
+                    _ => win_hook::COMMIT_FORMAT_RESULT,
+                };
+                win_hook::set_commit_format(new_fmt);
+                save_commit_format(new_fmt);
+            }
+            ID_HIST_1 | ID_HIST_3 | ID_HIST_5 | ID_HIST_10 => {
+                let n = match cmd as usize {
+                    ID_HIST_1 => 1,
+                    ID_HIST_3 => 3,
+                    ID_HIST_5 => 5,
+                    _ => 10,
+                };
+                history::set_max(n);
+                write_reg_string(CONFIG_SUBKEY, HISTMAX_VALUE_NAME, &n.to_string());
             }
             ID_AUTOSTART => {
                 let new_state = !autostart_enabled();
@@ -308,6 +357,30 @@ fn save_mode(mode: u8) {
         _ => "always",
     };
     write_reg_string(CONFIG_SUBKEY, MODE_VALUE_NAME, text);
+}
+
+/// Load the persisted commit format (default: 仅结果).
+fn load_commit_format() -> u8 {
+    match read_reg_string(CONFIG_SUBKEY, FORMAT_VALUE_NAME).as_deref() {
+        Some("full") => win_hook::COMMIT_FORMAT_FULL,
+        _ => win_hook::COMMIT_FORMAT_RESULT,
+    }
+}
+
+fn save_commit_format(fmt: u8) {
+    let text = match fmt {
+        win_hook::COMMIT_FORMAT_FULL => "full",
+        _ => "result",
+    };
+    write_reg_string(CONFIG_SUBKEY, FORMAT_VALUE_NAME, text);
+}
+
+/// Load the persisted history capacity (default: 3).
+fn load_history_max() -> usize {
+    match read_reg_string(CONFIG_SUBKEY, HISTMAX_VALUE_NAME).as_deref().and_then(|s| s.parse::<usize>().ok()) {
+        Some(n @ 1..=10) => n,
+        _ => 3,
+    }
 }
 
 fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
